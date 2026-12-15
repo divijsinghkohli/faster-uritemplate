@@ -1,0 +1,8 @@
+faster-uritemplate is a Rust reimplementation of the Python package
+"uritemplate" (https://github.com/python-hyper/uritemplate), version 4.2.0,
+Copyright 2013 Ian Stapleton Cordasco, dual-licensed under BSD-3-Clause
+and Apache-2.0.
+
+The test suite under tests/upstream/ (including the RFC 6570 fixtures from
+https://github.com/uri-templates/uritemplate-test) is vendored from that
+release, with only its import changed, and remains under its original licenses.
