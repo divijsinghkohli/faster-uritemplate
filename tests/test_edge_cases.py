@@ -180,3 +180,24 @@ def test_subclassing():
 
     t = T("{a}")
     assert t.expand(a=1) == "1" and isinstance(t.partial(), fast.URITemplate)
+
+
+def test_patch_redirects_uritemplate_imports():
+    import subprocess
+    import sys
+    import textwrap
+
+    code = textwrap.dedent(
+        """
+        import faster_uritemplate
+        faster_uritemplate.patch()
+        import uritemplate
+        from uritemplate import expand, URITemplate
+        from uritemplate.variable import Operator
+        assert uritemplate is faster_uritemplate
+        assert URITemplate is faster_uritemplate.URITemplate
+        assert expand("{/a*}", a=[1, 2]) == "/1/2"
+        assert Operator.from_string("?").value == "?"
+        """
+    )
+    subprocess.run([sys.executable, "-c", code], check=True)
