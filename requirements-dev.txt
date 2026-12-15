@@ -1,0 +1,5 @@
+uritemplate==4.2.0
+pyperf==2.*
+pytest>=8
+hypothesis>=6
+maturin>=1.7,<2
