@@ -5,13 +5,25 @@ build-backend = "maturin"
 [project]
 name = "faster-uritemplate"
 version = "0.1.0"
-description = "A Rust rewrite of uritemplate (RFC 6570 URI Templates) with the same API"
+description = "Drop-in Rust rewrite of uritemplate (RFC 6570 URI Templates): same API, ~30x faster"
 readme = "README.md"
 requires-python = ">=3.9"
 license = { text = "BSD-3-Clause OR Apache-2.0" }
 authors = [{ name = "Divij Kohli" }]
+keywords = ["uritemplate", "rfc6570", "uri", "url", "template", "rust", "fast"]
 classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Operating System :: OS Independent",
     "Programming Language :: Rust",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Internet :: WWW/HTTP",
+    "Topic :: Software Development :: Libraries :: Python Modules",
+    "Typing :: Typed",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: Implementation :: CPython",
     "License :: OSI Approved :: BSD License",
@@ -20,6 +32,8 @@ classifiers = [
 
 [project.urls]
 Repository = "https://github.com/divijsinghkohli/faster-uritemplate"
+Issues = "https://github.com/divijsinghkohli/faster-uritemplate/issues"
+Benchmarks = "https://github.com/divijsinghkohli/faster-uritemplate#benchmarks"
 Upstream = "https://github.com/python-hyper/uritemplate"
 
 [tool.maturin]

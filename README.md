@@ -1,5 +1,8 @@
 # faster-uritemplate
 
+[![CI](https://github.com/divijsinghkohli/faster-uritemplate/actions/workflows/ci.yml/badge.svg)](https://github.com/divijsinghkohli/faster-uritemplate/actions/workflows/ci.yml)
+[![PyPI](https://img.shields.io/pypi/v/faster-uritemplate)](https://pypi.org/project/faster-uritemplate/)
+
 A ground-up Rust rewrite of the Python package [`uritemplate`](https://github.com/python-hyper/uritemplate)
 (RFC 6570 URI Templates), exposed to Python with the exact same API.
 
@@ -13,6 +16,28 @@ from faster_uritemplate import URITemplate, expand
 **Result: 10.7× to 44.5× faster than `uritemplate` 4.2.0 on every benchmarked
 operation**, with identical output, verified by upstream's own test suite,
 the RFC 6570 conformance suite and differential fuzzing (see below).
+
+## Install
+
+```sh
+pip install faster-uritemplate
+```
+
+Pre-built wheels for Linux (x86_64, aarch64; glibc and musl), macOS (Intel and
+Apple Silicon) and Windows, Python 3.9 to 3.13. No Rust toolchain needed.
+
+### Speeding up libraries that use `uritemplate`
+Most code reaches `uritemplate` through another library such as
+`google-api-python-client` or `PyGithub`. To make them use the Rust version
+without touching their code, call `patch()` once at startup, **before**
+importing them:
+
+```python
+import faster_uritemplate
+faster_uritemplate.patch()   # `import uritemplate` now loads faster_uritemplate
+
+from googleapiclient.discovery import build  # uses the Rust version
+```
 
 ## Why `uritemplate`?
 
