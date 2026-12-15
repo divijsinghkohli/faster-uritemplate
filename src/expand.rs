@@ -163,27 +163,16 @@ fn items<'py>(v: &Bound<'py, PyAny>, tuples: bool) -> PyResult<Vec<(Bound<'py, P
                 all_str &= k.is_exact_instance_of::<PyString>();
                 out.push((k, val));
             }
-            if all_str {
+            if all_str && out.iter().all(|(k, _)| k.cast::<PyString>().unwrap().to_str().is_ok()) {
                 // Python compares str by code point, which is the same as
                 // comparing UTF-8 bytes. Keys are unique, so values are never
                 // compared.
-                let mut keyed: Vec<(Cow<'_, str>, usize)> = Vec::with_capacity(out.len());
-                let mut ok = true;
-                for (i, (k, _)) in out.iter().enumerate() {
-                    match k.cast::<PyString>().unwrap().to_cow() {
-                        Ok(s) => keyed.push((s, i)),
-                        Err(_) => {
-                            ok = false;
-                            break;
-                        }
-                    }
-                }
-                if ok {
-                    keyed.sort_by(|a, b| a.0.cmp(&b.0));
-                    let order: Vec<usize> = keyed.into_iter().map(|(_, i)| i).collect();
-                    let mut slots: Vec<Option<_>> = out.into_iter().map(Some).collect();
-                    return Ok(order.into_iter().map(|i| slots[i].take().unwrap()).collect());
-                }
+                out.sort_unstable_by(|a, b| {
+                    let ka = a.0.cast::<PyString>().unwrap().to_str().unwrap();
+                    let kb = b.0.cast::<PyString>().unwrap().to_str().unwrap();
+                    ka.cmp(kb)
+                });
+                return Ok(out);
             }
             out.clear();
         }
@@ -196,6 +185,62 @@ fn items<'py>(v: &Bound<'py, PyAny>, tuples: bool) -> PyResult<Vec<(Bound<'py, P
         out.push((item.get_item(0)?, item.get_item(1)?));
     }
     Ok(out)
+}
+
+/// `text[:prefix]` with Python slice semantics (code points, negative ok).
+#[inline]
+fn str_prefix(text: &str, p: i64) -> &str {
+    if p == 0 {
+        return text;
+    }
+    let n = if p > 0 {
+        if text.is_ascii() {
+            return &text[..(p as usize).min(text.len())];
+        }
+        p as usize
+    } else {
+        let count = text.chars().count() as i64;
+        (count + p).max(0) as usize
+    };
+    let end = text.char_indices().nth(n).map(|(i, _)| i).unwrap_or(text.len());
+    &text[..end]
+}
+
+/// For a `str` value, its (prefix-truncated) text without creating a new
+/// Python object. `None` for other types, which use `apply_prefix`.
+#[inline]
+fn str_scalar<'a>(v: &'a Bound<'_, PyAny>, prefix: Option<i64>) -> Option<&'a str> {
+    let s = v.cast::<PyString>().ok()?;
+    let text = s.to_str().ok()?;
+    Some(str_prefix(text, prefix.unwrap_or(0)))
+}
+
+/// `Operator.quote` for text already known to be a `str`.
+#[inline]
+fn op_quote_str(op: Op, text: &str, out: &mut String) {
+    if op.keeps_encoded() {
+        if has_pct_escape(text.as_bytes()) {
+            out.push_str(text);
+        } else {
+            quote_into(out, text.as_bytes(), SafeSet::RESERVED);
+        }
+    } else {
+        quote_into(out, text.as_bytes(), SafeSet::EMPTY);
+    }
+}
+
+/// The scalar branch shared by all expansions:
+/// `self.operator.quote(value[:prefix] if prefix else value)`.
+#[inline]
+fn quote_scalar(op: Op, v: &Bound<'_, PyAny>, prefix: Option<i64>, out: &mut String) -> PyResult<()> {
+    if let Some(text) = str_scalar(v, prefix) {
+        op_quote_str(op, text, out);
+        return Ok(());
+    }
+    match apply_prefix(v, prefix)? {
+        Some(p) => op_quote_into(op, &p, out),
+        None => op_quote_into(op, v, out),
+    }
 }
 
 /// `value[:prefix] if prefix else value`. Returns `None` when nothing changes.
@@ -268,15 +313,7 @@ pub fn op_quote_into(op: Op, v: &Bound<'_, PyAny>, out: &mut String) -> PyResult
         }
     }
     let text = op_text(v)?;
-    if op.keeps_encoded() {
-        if has_pct_escape(text.as_bytes()) {
-            out.push_str(&text);
-        } else {
-            quote_into(out, text.as_bytes(), SafeSet::RESERVED);
-        }
-    } else {
-        quote_into(out, text.as_bytes(), SafeSet::EMPTY);
-    }
+    op_quote_str(op, &text, out);
     Ok(())
 }
 
@@ -348,10 +385,7 @@ pub fn string_expansion(op: Op, _name: &str, v: &Bound<'_, PyAny>, explode: bool
                 op_quote_into(op, val, out)?;
             }
         }
-        Shape::Scalar => match apply_prefix(v, prefix)? {
-            Some(p) => op_quote_into(op, &p, out)?,
-            None => op_quote_into(op, v, out)?,
-        },
+        Shape::Scalar => quote_scalar(op, v, prefix, out)?,
     }
     Ok(true)
 }
@@ -410,10 +444,7 @@ pub fn label_path_expansion(op: Op, _name: &str, v: &Bound<'_, PyAny>, explode: 
             Ok(n > 0)
         }
         Shape::Scalar => {
-            match apply_prefix(v, prefix)? {
-                Some(p) => op_quote_into(op, &p, out)?,
-                None => op_quote_into(op, v, out)?,
-            }
+            quote_scalar(op, v, prefix, out)?;
             Ok(true)
         }
     }
@@ -492,6 +523,14 @@ pub fn semi_path_expansion(op: Op, name: &str, v: &Bound<'_, PyAny>, explode: bo
             Ok(true)
         }
         Shape::Scalar => {
+            if let Some(text) = str_scalar(v, prefix) {
+                out.push_str(name);
+                if !text.is_empty() {
+                    out.push('=');
+                    op_quote_str(op, text, out);
+                }
+                return Ok(true);
+            }
             let sliced = apply_prefix(v, prefix)?;
             let val = sliced.as_ref().unwrap_or(v);
             out.push_str(name);
@@ -569,10 +608,7 @@ pub fn query_expansion(op: Op, name: &str, v: &Bound<'_, PyAny>, explode: bool, 
             out.push_str(name);
             out.push('=');
             if v.is_truthy()? {
-                match apply_prefix(v, prefix)? {
-                    Some(p) => op_quote_into(op, &p, out)?,
-                    None => op_quote_into(op, v, out)?,
-                }
+                quote_scalar(op, v, prefix, out)?;
             }
             Ok(true)
         }
