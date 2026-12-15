@@ -119,7 +119,8 @@ literal = st.text(alphabet=st.sampled_from(list("abc/:?&=-.{} %é")), max_size=6
 template_st = st.lists(st.one_of(expression, literal), max_size=5).map("".join)
 values_dict = st.dictionaries(st.sampled_from(NAMES), values_st, max_size=6)
 
-FUZZ = settings(max_examples=3000, deadline=None, suppress_health_check=list(HealthCheck))
+# Override with FUZZ_EXAMPLES=<n> for longer campaigns.
+FUZZ = settings(max_examples=int(os.environ.get("FUZZ_EXAMPLES", "3000")), deadline=None, suppress_health_check=list(HealthCheck))
 
 
 @FUZZ
