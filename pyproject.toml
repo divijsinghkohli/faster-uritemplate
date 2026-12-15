@@ -1,0 +1,31 @@
+[build-system]
+requires = ["maturin>=1.7,<2"]
+build-backend = "maturin"
+
+[project]
+name = "faster-uritemplate"
+version = "0.1.0"
+description = "A Rust rewrite of uritemplate (RFC 6570 URI Templates) with the same API"
+readme = "README.md"
+requires-python = ">=3.9"
+license = { text = "BSD-3-Clause OR Apache-2.0" }
+authors = [{ name = "Divij Kohli" }]
+classifiers = [
+    "Programming Language :: Rust",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: Implementation :: CPython",
+    "License :: OSI Approved :: BSD License",
+    "License :: OSI Approved :: Apache Software License",
+]
+
+[project.urls]
+Repository = "https://github.com/divijsinghkohli/faster-uritemplate"
+Upstream = "https://github.com/python-hyper/uritemplate"
+
+[tool.maturin]
+python-source = "python"
+module-name = "faster_uritemplate._core"
+features = ["pyo3/extension-module"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

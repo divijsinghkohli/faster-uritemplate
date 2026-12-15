@@ -3,7 +3,7 @@ PY ?= .venv/bin/python
 .PHONY: dev test bench bench-baseline bench-faster report
 
 dev:
-	$(PY) -m maturin develop --release
+	env -u CONDA_PREFIX VIRTUAL_ENV=$(CURDIR)/.venv $(PY) -m maturin develop --release --uv
 
 test:
 	$(PY) -m pytest -q tests
