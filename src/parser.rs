@@ -19,6 +19,9 @@ pub struct VarSpec {
     /// `None` when no `:N` modifier was given. Values outside the `i64` range
     /// are clamped. Slicing gives the same result.
     pub prefix: Option<i64>,
+    /// The exact Python int when it did not fit in `i64` (shown by
+    /// `URIVariable.variables`).
+    pub prefix_big: Option<Py<PyAny>>,
 }
 
 /// A parsed expression: the content between `{` and `}`.
@@ -48,6 +51,7 @@ impl ExprSpec {
                     name_py: v.name_py.clone_ref(py),
                     explode: v.explode,
                     prefix: v.prefix,
+                    prefix_big: v.prefix_big.as_ref().map(|p| p.clone_ref(py)),
                 })
                 .collect(),
             defaults: self
@@ -118,20 +122,20 @@ pub fn build_segments(uri: &str, matches: &[(usize, usize)], originals: &[&str])
     segs
 }
 
-/// Python's `int(s, 10)`, clamped to `i64`.
-fn parse_prefix(py: Python<'_>, s: &str) -> PyResult<i64> {
+/// Python's `int(s, 10)`, clamped to `i64`, plus the exact int if clamped.
+fn parse_prefix(py: Python<'_>, s: &str) -> PyResult<(i64, Option<Py<PyAny>>)> {
     if !s.is_empty() && s.len() <= 18 && s.bytes().all(|c| c.is_ascii_digit()) {
-        return Ok(s.parse::<i64>().unwrap());
+        return Ok((s.parse::<i64>().unwrap(), None));
     }
     // Slow path: whitespace, signs, underscores, non-ASCII digits, huge
     // numbers, invalid input. Let Python decide and raise ValueError.
     let int_type = py.get_type::<pyo3::types::PyInt>();
     let v = int_type.call1((s, 10))?;
     match v.extract::<i64>() {
-        Ok(n) => Ok(n),
+        Ok(n) => Ok((n, None)),
         Err(_) => {
             let positive = v.gt(0)?;
-            Ok(if positive { i64::MAX } else { i64::MIN })
+            Ok((if positive { i64::MAX } else { i64::MIN }, Some(v.unbind())))
         }
     }
 }
@@ -170,9 +174,12 @@ pub fn parse_into(py: Python<'_>, spec: &mut ExprSpec) -> PyResult<()> {
         name = name.trim_end_matches('*');
 
         let mut prefix = None;
+        let mut prefix_big = None;
         if let Some((n, p)) = name.split_once(':') {
             name = n;
-            prefix = Some(parse_prefix(py, p)?);
+            let (value, big) = parse_prefix(py, p)?;
+            prefix = Some(value);
+            prefix_big = big;
         }
 
         if let Some(d) = default_val {
@@ -191,6 +198,7 @@ pub fn parse_into(py: Python<'_>, spec: &mut ExprSpec) -> PyResult<()> {
             name_py: PyString::intern(py, name).unbind(),
             explode,
             prefix,
+            prefix_big,
         });
     }
     Ok(())
