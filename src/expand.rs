@@ -16,7 +16,7 @@ use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyBool, PyBytes, PyComplex, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple};
 
 use crate::operator::Op;
-use crate::parser::ExprSpec;
+use crate::parser::ExprView;
 use crate::quote::{has_pct_escape, quote_into, SafeSet};
 
 // ---------------------------------------------------------------------------
@@ -690,13 +690,14 @@ impl<'a, 'py> Lookup<'a, 'py> {
 /// `URIVariable.expand()` for one expression, appending the expansion
 /// (possibly empty) to `out`.
 #[inline]
-pub fn expand_expr(py: Python<'_>, spec: &ExprSpec, lookup: &Lookup<'_, '_>, out: &mut String) -> PyResult<()> {
-    let op = spec.op;
+pub fn expand_expr(py: Python<'_>, spec: ExprView<'_>, lookup: &Lookup<'_, '_>, out: &mut String) -> PyResult<()> {
+    let op = spec.op();
     let f = expansion_for(op);
     let mut count = 0usize;
-    for var in &spec.vars {
-        let mut value = lookup.get(py, var.name_py(py))?;
-        if !spec.defaults.is_empty() {
+    for var in spec.vars() {
+        let name = spec.name(var);
+        let mut value = lookup.get(py, spec.name_py(py, var))?;
+        if spec.has_defaults() {
             let falsy = match &value {
                 None => true,
                 Some(v) => !v.is_truthy()?,
@@ -707,7 +708,7 @@ pub fn expand_expr(py: Python<'_>, spec: &ExprSpec, lookup: &Lookup<'_, '_>, out
                     Some(v) => v.ne("")?,
                 };
                 if ne_empty {
-                    if let Some(d) = spec.default_for(&var.name) {
+                    if let Some(d) = spec.default_for(name) {
                         value = Some(d.bind(py).clone().into_any());
                     }
                 }
@@ -728,7 +729,7 @@ pub fn expand_expr(py: Python<'_>, spec: &ExprSpec, lookup: &Lookup<'_, '_>, out
         };
         let mark = out.len();
         out.push_str(if count == 0 { op.variable_prefix() } else { op.separator() });
-        if f(op, &var.name, &value, var.explode, var.prefix, out)? {
+        if f(op, name, &value, var.explode, var.prefix, out)? {
             count += 1;
         } else {
             out.truncate(mark);

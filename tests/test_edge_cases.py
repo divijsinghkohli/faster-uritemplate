@@ -108,6 +108,13 @@ def test_reassigning_uri():
 
 def test_duplicate_expressions():
     compare_template("{a}{a}{/a}{a}", {"a": "1"})
+    ot, ft = orig.URITemplate("{a}-{a}"), fast.URITemplate("{a}-{a}")
+    ot.variables[0].operator = orig.variable.Operator.path_segment
+    ft.variables[0].operator = fast.variable.Operator.path_segment
+    assert ot.expand(a="x") == ft.expand(a="x")
+    ot.variables[1].operator = orig.variable.Operator.fragment
+    ft.variables[1].operator = fast.variable.Operator.fragment
+    assert ot.expand(a="x") == ft.expand(a="x")
 
 
 def test_equality_and_hashing():

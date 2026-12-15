@@ -15,7 +15,7 @@ mod quote;
 
 use expand::{expand_expr, Lookup};
 use operator::Op;
-use parser::{build_segments, parse_expression, scan_template, ExprSpec, Segment};
+use parser::{build_segments, scan_template, ExprView, Parsed, Segment};
 use quote::SafeSet;
 
 // ---------------------------------------------------------------------------
@@ -24,66 +24,31 @@ use quote::SafeSet;
 
 /// A parsed template. Immutable and shareable.
 struct Compiled {
-    exprs: Vec<ExprSpec>,
-    segments: Vec<Segment>,
+    p: Parsed,
     /// `variable_names` as Python strings, built on first use.
     names_py: PyOnceLock<Py<PyList>>,
 }
 
 impl Compiled {
-    /// Scan and parse in a single pass.
     fn new(py: Python<'_>, uri: &str) -> PyResult<Compiled> {
-        let b = uri.as_bytes();
-        let mut exprs = Vec::new();
-        let mut segments = Vec::new();
-        let mut last = 0;
-        let mut i = 0;
-        // Same matching rules as `scan_template` (the regex `{([^}]+)}`).
-        while i < b.len() {
-            if b[i] == b'{' {
-                match b[i + 1..].iter().position(|&c| c == b'}') {
-                    None => break,
-                    Some(0) => {}
-                    Some(off) => {
-                        let end = i + 1 + off + 1;
-                        if i > last {
-                            segments.push(Segment::Lit(last, i));
-                        }
-                        exprs.push(parse_expression(py, &uri[i + 1..end - 1])?);
-                        // Duplicate expressions have identical specs, so each
-                        // match can use its own index.
-                        segments.push(Segment::Expr { start: i, end, var: Some(exprs.len() - 1) });
-                        last = end;
-                        i = end;
-                        continue;
-                    }
-                }
-            }
-            i += 1;
-        }
-        if last < uri.len() {
-            segments.push(Segment::Lit(last, uri.len()));
-        }
-        Ok(Compiled { exprs, segments, names_py: PyOnceLock::new() })
-    }
-
-    /// Variable names in order of first appearance (`variable_names`).
-    fn names(&self) -> Vec<&str> {
-        let mut names: Vec<&str> = Vec::new();
-        for e in &self.exprs {
-            for v in &e.vars {
-                if !names.contains(&v.name.as_str()) {
-                    names.push(&v.name);
-                }
-            }
-        }
-        names
+        Ok(Compiled { p: Parsed::template(py, uri)?, names_py: PyOnceLock::new() })
     }
 
     fn names_py<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
-        let list = self
-            .names_py
-            .get_or_try_init(py, || -> PyResult<_> { Ok(PyList::new(py, self.names())?.unbind()) })?;
+        let list = self.names_py.get_or_try_init(py, || -> PyResult<_> {
+            // Variable names in order of first appearance.
+            let mut names: Vec<&str> = Vec::new();
+            for i in 0..self.p.exprs.len() {
+                let view = self.p.view(i);
+                for v in view.vars() {
+                    let n = view.name(v);
+                    if !names.contains(&n) {
+                        names.push(n);
+                    }
+                }
+            }
+            Ok(PyList::new(py, names)?.unbind())
+        })?;
         Ok(list.bind(py).clone())
     }
 }
@@ -119,7 +84,8 @@ const CACHE_LIMIT: usize = 1024;
 static CACHE: OnceLock<Mutex<HashMap<String, Arc<Compiled>, FxBuild>>> = OnceLock::new();
 
 /// Parse `uri`, reusing a previous parse of the same string. Parsing is pure,
-/// so the cache cannot change results.
+/// so the cache cannot change results. Only the module-level one-shot
+/// functions use it; `URITemplate(uri)` always parses.
 fn compiled_cached(py: Python<'_>, uri: &str) -> PyResult<Arc<Compiled>> {
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::default()));
     if let Some(c) = cache.lock().unwrap().get(uri) {
@@ -134,14 +100,40 @@ fn compiled_cached(py: Python<'_>, uri: &str) -> PyResult<Arc<Compiled>> {
     Ok(c)
 }
 
-/// Render `uri` using `segments` and the expression specs.
+/// Render a template whose text is unchanged since parsing: expressions are
+/// visited in order and literals are copied from between them.
 /// `replace` selects partial-expansion behaviour.
 #[inline]
-fn render<'s>(
+fn render_parsed<'s>(
+    py: Python<'_>,
+    p: &Parsed,
+    view_at: impl Fn(usize) -> ExprView<'s>,
+    lookup: &Lookup<'_, '_>,
+    replace: bool,
+) -> PyResult<String> {
+    let text = p.text.as_str();
+    let mut out = String::with_capacity(text.len() + 32);
+    let mut last = 0;
+    for i in 0..p.exprs.len() {
+        let (start, end) = p.match_range(i);
+        out.push_str(&text[last..start]);
+        let mark = out.len();
+        expand_expr(py, view_at(i), lookup, &mut out)?;
+        if replace && out.len() == mark {
+            out.push_str(&text[start..end]);
+        }
+        last = end;
+    }
+    out.push_str(&text[last..]);
+    Ok(out)
+}
+
+/// Render using explicit segments (after `uri` or `variables` was reassigned).
+fn render_segments<'s>(
     py: Python<'_>,
     uri: &str,
     segments: &[Segment],
-    spec_at: impl Fn(usize) -> &'s ExprSpec,
+    view_at: impl Fn(usize) -> ExprView<'s>,
     lookup: &Lookup<'_, '_>,
     replace: bool,
 ) -> PyResult<String> {
@@ -152,7 +144,7 @@ fn render<'s>(
             Segment::Expr { start, end, var } => {
                 let mark = out.len();
                 if let Some(i) = var {
-                    expand_expr(py, spec_at(i), lookup, &mut out)?;
+                    expand_expr(py, view_at(i), lookup, &mut out)?;
                 }
                 if replace && out.len() == mark {
                     out.push_str(&uri[start..end]);
@@ -200,13 +192,18 @@ fn op_from_value(s: &str) -> PyResult<Op> {
 
 #[pyclass(module = "faster_uritemplate.variable", name = "URIVariable", subclass)]
 struct URIVariable {
-    spec: ExprSpec,
+    p: Parsed,
 }
 
 impl URIVariable {
+    #[inline]
+    fn view(&self) -> ExprView<'_> {
+        self.p.view(0)
+    }
+
     fn private(&self, f: expand::ExpansionFn, name: &str, value: &Bound<'_, PyAny>, explode: bool, prefix: Option<i64>) -> PyResult<Option<String>> {
         let mut out = String::new();
-        Ok(if f(self.spec.op, name, value, explode, prefix, &mut out)? { Some(out) } else { None })
+        Ok(if f(self.view().op(), name, value, explode, prefix, &mut out)? { Some(out) } else { None })
     }
 }
 
@@ -214,73 +211,77 @@ impl URIVariable {
 impl URIVariable {
     #[new]
     fn new(py: Python<'_>, var: &str) -> PyResult<Self> {
-        Ok(URIVariable { spec: parse_expression(py, var)? })
+        Ok(URIVariable { p: Parsed::single(py, var)? })
     }
 
     #[getter]
     fn original(&self) -> &str {
-        &self.spec.original
+        &self.p.text
     }
 
     #[getter]
     fn operator<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        operator_member(py, self.spec.op)
+        operator_member(py, self.view().op())
     }
 
     #[setter]
     fn set_operator(&mut self, value: &Bound<'_, PyAny>) -> PyResult<()> {
-        self.spec.op = op_from_object(value)?;
+        self.p.exprs[0].op = op_from_object(value)?;
         Ok(())
     }
 
     /// `[(name, {"explode": bool, "prefix": int | None}), ...]`
     #[getter]
     fn variables<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        let view = self.view();
         let list = PyList::empty(py);
-        for v in &self.spec.vars {
+        for v in view.vars() {
             let opts = PyDict::new(py);
             opts.set_item("explode", v.explode)?;
             match &v.prefix_big {
                 Some(big) => opts.set_item("prefix", big.bind(py))?,
                 None => opts.set_item("prefix", v.prefix)?,
             }
-            list.append(PyTuple::new(py, [v.name_py(py).bind(py).clone().into_any(), opts.into_any()])?)?;
+            let name = view.name_py(py, v).bind(py).clone().into_any();
+            list.append(PyTuple::new(py, [name, opts.into_any()])?)?;
         }
         Ok(list)
     }
 
     #[getter]
     fn variable_names(&self) -> Vec<&str> {
-        self.spec.vars.iter().map(|v| v.name.as_str()).collect()
+        let view = self.view();
+        view.vars().iter().map(|v| view.name(v)).collect()
     }
 
     #[getter]
     fn defaults<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let d = PyDict::new(py);
-        for (k, v) in &self.spec.defaults {
+        for (k, v) in self.view().defaults() {
             d.set_item(k, v.bind(py))?;
         }
         Ok(d)
     }
 
     fn __repr__(&self) -> String {
-        format!("URIVariable({})", self.spec.original)
+        format!("URIVariable({})", self.p.text)
     }
 
     fn __str__(&self) -> &str {
-        &self.spec.original
+        &self.p.text
     }
 
     fn parse(&mut self, py: Python<'_>) -> PyResult<()> {
-        parser::parse_into(py, &mut self.spec)
+        self.p.reparse_single(py)
     }
 
     #[pyo3(signature = (var_dict = None))]
     fn expand<'py>(&self, py: Python<'py>, var_dict: Option<&Bound<'py, PyAny>>) -> PyResult<Bound<'py, PyDict>> {
         let result = PyDict::new(py);
+        let original = self.p.text.as_str();
         let vd = match var_dict {
             None => {
-                result.set_item(&self.spec.original, &self.spec.original)?;
+                result.set_item(original, original)?;
                 return Ok(result);
             }
             Some(v) => v,
@@ -290,8 +291,8 @@ impl URIVariable {
             Err(_) => Lookup::Generic(vd.clone()),
         };
         let mut out = String::new();
-        expand_expr(py, &self.spec, &lookup, &mut out)?;
-        result.set_item(&self.spec.original, out)?;
+        expand_expr(py, self.view(), &lookup, &mut out)?;
+        result.set_item(original, out)?;
         Ok(result)
     }
 
@@ -319,67 +320,74 @@ impl URIVariable {
 #[pyclass(module = "faster_uritemplate.template", name = "URITemplate", subclass)]
 struct URITemplate {
     uri: Py<PyString>,
-    uri_s: String,
     compiled: Arc<Compiled>,
     /// Set once `.variables` has been accessed (or assigned). From then on,
     /// expansion reads these objects, so mutations such as changing a
     /// variable's `operator` take effect, as they do upstream.
     objs: Option<Vec<Py<URIVariable>>>,
-    /// Segments differing from `compiled.segments` (after `uri` or
-    /// `variables` is reassigned).
-    segments_override: Option<Vec<Segment>>,
+    /// Set after `uri` or `variables` is reassigned: the current text and
+    /// its segments, mapped onto the current variables.
+    overridden: Option<(String, Vec<Segment>)>,
     names: Option<Py<PyAny>>,
 }
 
 impl URITemplate {
     fn from_compiled(py: Python<'_>, uri: &str, compiled: Arc<Compiled>) -> Self {
-        URITemplate {
-            uri: PyString::new(py, uri).unbind(),
-            uri_s: uri.to_owned(),
-            compiled,
-            objs: None,
-            segments_override: None,
-            names: None,
-        }
+        URITemplate { uri: PyString::new(py, uri).unbind(), compiled, objs: None, overridden: None, names: None }
     }
 
-    fn segments(&self) -> &[Segment] {
-        self.segments_override.as_deref().unwrap_or(&self.compiled.segments)
+    #[inline]
+    fn text(&self) -> &str {
+        match &self.overridden {
+            Some((t, _)) => t,
+            None => &self.compiled.p.text,
+        }
     }
 
     fn expand_with(&self, py: Python<'_>, lookup: &Lookup<'_, '_>, replace: bool) -> PyResult<String> {
-        match &self.objs {
-            None => {
-                if self.compiled.exprs.is_empty() {
-                    return Ok(self.uri_s.clone());
+        let p = &self.compiled.p;
+        match (&self.objs, &self.overridden) {
+            (None, None) => {
+                if p.exprs.is_empty() {
+                    return Ok(p.text.clone());
                 }
-                let exprs = &self.compiled.exprs;
-                render(py, &self.uri_s, self.segments(), |i| &exprs[i], lookup, replace)
+                render_parsed(py, p, |i| p.view(i), lookup, replace)
             }
-            Some(objs) => {
+            (None, Some((text, segs))) => {
+                if p.exprs.is_empty() {
+                    return Ok(text.clone());
+                }
+                render_segments(py, text, segs, |i| p.view(i), lookup, replace)
+            }
+            (Some(objs), ov) => {
                 if objs.is_empty() {
-                    return Ok(self.uri_s.clone());
+                    return Ok(self.text().to_owned());
                 }
                 let refs: Vec<PyRef<'_, URIVariable>> = objs.iter().map(|o| o.borrow(py)).collect();
-                render(py, &self.uri_s, self.segments(), |i| &refs[i].spec, lookup, replace)
+                match ov {
+                    None => render_parsed(py, p, |i| refs[i].view(), lookup, replace),
+                    Some((text, segs)) => render_segments(py, text, segs, |i| refs[i].view(), lookup, replace),
+                }
             }
         }
     }
 
-    fn resegment(&mut self, py: Python<'_>) {
-        let matches = scan_template(&self.uri_s);
+    /// Recompute segments for the current text against the current variables.
+    fn resegment(&mut self, py: Python<'_>, text: String) {
+        let matches = scan_template(&text);
         let segs = match &self.objs {
             None => {
-                let originals: Vec<&str> = self.compiled.exprs.iter().map(|e| e.original.as_str()).collect();
-                build_segments(&self.uri_s, &matches, &originals)
+                let p = &self.compiled.p;
+                let originals: Vec<&str> = (0..p.exprs.len()).map(|i| p.view(i).original()).collect();
+                build_segments(&text, &matches, &originals)
             }
             Some(objs) => {
                 let refs: Vec<PyRef<'_, URIVariable>> = objs.iter().map(|o| o.borrow(py)).collect();
-                let originals: Vec<&str> = refs.iter().map(|r| r.spec.original.as_str()).collect();
-                build_segments(&self.uri_s, &matches, &originals)
+                let originals: Vec<&str> = refs.iter().map(|r| r.p.text.as_str()).collect();
+                build_segments(&text, &matches, &originals)
             }
         };
-        self.segments_override = Some(segs);
+        self.overridden = Some((text, segs));
     }
 }
 
@@ -387,16 +395,8 @@ impl URITemplate {
 impl URITemplate {
     #[new]
     fn new(py: Python<'_>, uri: &Bound<'_, PyString>) -> PyResult<Self> {
-        let s = uri.to_cow()?;
-        let compiled = Arc::new(Compiled::new(py, &s)?);
-        Ok(URITemplate {
-            uri: uri.clone().unbind(),
-            uri_s: s.into_owned(),
-            compiled,
-            objs: None,
-            segments_override: None,
-            names: None,
-        })
+        let compiled = Arc::new(Compiled::new(py, &uri.to_cow()?)?);
+        Ok(URITemplate { uri: uri.clone().unbind(), compiled, objs: None, overridden: None, names: None })
     }
 
     #[getter]
@@ -406,20 +406,30 @@ impl URITemplate {
 
     #[setter]
     fn set_uri(&mut self, py: Python<'_>, value: &Bound<'_, PyString>) -> PyResult<()> {
-        self.uri_s = value.to_cow()?.into_owned();
+        let text = value.to_cow()?.into_owned();
         self.uri = value.clone().unbind();
-        self.resegment(py);
+        self.resegment(py, text);
         Ok(())
     }
 
     #[getter]
     fn variables<'py>(&mut self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
         if self.objs.is_none() {
-            let mut objs = Vec::with_capacity(self.compiled.exprs.len());
-            for e in &self.compiled.exprs {
-                objs.push(Py::new(py, URIVariable { spec: e.clone_ref(py) })?);
+            let p = &self.compiled.p;
+            let mut objs = Vec::with_capacity(p.exprs.len());
+            for i in 0..p.exprs.len() {
+                objs.push(Py::new(py, URIVariable { p: p.extract(py, i) })?);
             }
             self.objs = Some(objs);
+            // With duplicate expressions, upstream substitutes the expansion
+            // of the *last* variable with that text. They only differ once a
+            // variable is mutated, which needs these objects, so map now.
+            let n = p.exprs.len();
+            let has_dupes = (0..n).any(|i| (i + 1..n).any(|j| p.view(i).original() == p.view(j).original()));
+            if has_dupes && self.overridden.is_none() {
+                let text = self.text().to_owned();
+                self.resegment(py, text);
+            }
         }
         PyList::new(py, self.objs.as_ref().unwrap().iter().map(|o| o.clone_ref(py)))
     }
@@ -427,7 +437,8 @@ impl URITemplate {
     #[setter]
     fn set_variables(&mut self, py: Python<'_>, value: Vec<Py<URIVariable>>) -> PyResult<()> {
         self.objs = Some(value);
-        self.resegment(py);
+        let text = self.text().to_owned();
+        self.resegment(py, text);
         Ok(())
     }
 
@@ -446,7 +457,7 @@ impl URITemplate {
     }
 
     fn __repr__(&self) -> String {
-        format!("URITemplate(\"{}\")", self.uri_s)
+        format!("URITemplate(\"{}\")", self.text())
     }
 
     fn __str__(&self, py: Python<'_>) -> Py<PyString> {
@@ -456,7 +467,7 @@ impl URITemplate {
     fn __eq__(&self, py: Python<'_>, other: &Bound<'_, PyAny>) -> Py<PyAny> {
         match other.cast::<URITemplate>() {
             Ok(o) => {
-                let eq = o.borrow().uri_s == self.uri_s;
+                let eq = o.borrow().text() == self.text();
                 eq.into_pyobject(py).unwrap().to_owned().into_any().unbind()
             }
             Err(_) => py.NotImplemented(),
@@ -604,26 +615,26 @@ impl OrderedSetBase {
 #[pyfunction]
 #[pyo3(name = "expand", signature = (uri, var_dict = None, **kwargs))]
 fn api_expand(py: Python<'_>, uri: &Bound<'_, PyString>, var_dict: Option<&Bound<'_, PyAny>>, kwargs: Option<&Bound<'_, PyDict>>) -> PyResult<String> {
-    let s = uri.to_cow()?;
-    let c = compiled_cached(py, &s)?;
+    let c = compiled_cached(py, &uri.to_cow()?)?;
     let lookup = Lookup::merged(py, var_dict, kwargs)?;
-    if c.exprs.is_empty() {
-        return Ok(s.into_owned());
+    let p = &c.p;
+    if p.exprs.is_empty() {
+        return Ok(p.text.clone());
     }
-    render(py, &s, &c.segments, |i| &c.exprs[i], &lookup, false)
+    render_parsed(py, p, |i| p.view(i), &lookup, false)
 }
 
 /// `uritemplate.partial(uri, var_dict=None, **kwargs)`.
 #[pyfunction]
 #[pyo3(name = "partial", signature = (uri, var_dict = None, **kwargs))]
 fn api_partial(py: Python<'_>, uri: &Bound<'_, PyString>, var_dict: Option<&Bound<'_, PyAny>>, kwargs: Option<&Bound<'_, PyDict>>) -> PyResult<URITemplate> {
-    let s = uri.to_cow()?;
-    let c = compiled_cached(py, &s)?;
+    let c = compiled_cached(py, &uri.to_cow()?)?;
     let lookup = Lookup::merged(py, var_dict, kwargs)?;
-    let out = if c.exprs.is_empty() {
-        s.into_owned()
+    let p = &c.p;
+    let out = if p.exprs.is_empty() {
+        p.text.clone()
     } else {
-        render(py, &s, &c.segments, |i| &c.exprs[i], &lookup, true)?
+        render_parsed(py, p, |i| p.view(i), &lookup, true)?
     };
     let oc = compiled_cached(py, &out)?;
     Ok(URITemplate::from_compiled(py, &out, oc))

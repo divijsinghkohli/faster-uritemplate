@@ -1,7 +1,14 @@
 //! Template parsing.
 //!
-//! `scan_template` reproduces `re.compile("{([^}]+)}").finditer(uri)`.
-//! `parse_expression` reproduces `URIVariable.parse()`.
+//! Template scanning reproduces `re.compile("{([^}]+)}").finditer(uri)`;
+//! expression parsing reproduces `URIVariable.parse()`.
+//!
+//! Layout: a `Parsed` owns one copy of the text plus flat vectors of
+//! expressions and variables, which refer to the text by byte ranges. Parsing
+//! a template therefore costs a handful of allocations in total, not several
+//! per variable.
+
+use std::ops::Range;
 
 use pyo3::exceptions::PyIndexError;
 use pyo3::prelude::*;
@@ -12,33 +19,26 @@ use crate::operator::Op;
 
 /// One `varspec` of an expression.
 pub struct VarSpec {
-    pub name: String,
-    /// Interned Python string for fast dict lookups (hash cached, identity
-    /// matches interned dict keys). Created on first use, so compiling a
-    /// template does not pay for it.
+    /// Byte range of the name in `Parsed::text`.
+    name: Range<u32>,
+    /// Interned Python string for fast dict lookups. Created on first use.
     name_py: PyOnceLock<Py<PyString>>,
     pub explode: bool,
     /// `None` when no `:N` modifier was given. Values outside the `i64` range
     /// are clamped. Slicing gives the same result.
     pub prefix: Option<i64>,
-    /// The exact Python int when it did not fit in `i64` (shown by
-    /// `URIVariable.variables`).
+    /// The exact Python int when it did not fit in `i64`.
     pub prefix_big: Option<Py<PyAny>>,
 }
 
 impl VarSpec {
-    #[inline]
-    pub fn name_py<'a>(&'a self, py: Python<'_>) -> &'a Py<PyString> {
-        self.name_py.get_or_init(py, || PyString::intern(py, &self.name).unbind())
-    }
-
-    fn clone_ref(&self, py: Python<'_>) -> VarSpec {
+    fn clone_shifted(&self, py: Python<'_>, shift: u32) -> VarSpec {
         let name_py = PyOnceLock::new();
         if let Some(n) = self.name_py.get(py) {
             let _ = name_py.set(py, n.clone_ref(py));
         }
         VarSpec {
-            name: self.name.clone(),
+            name: self.name.start - shift..self.name.end - shift,
             name_py,
             explode: self.explode,
             prefix: self.prefix,
@@ -49,29 +49,62 @@ impl VarSpec {
 
 /// A parsed expression: the content between `{` and `}`.
 pub struct ExprSpec {
-    pub original: String,
+    /// Byte range of the expression body (without braces) in the text.
+    body: Range<u32>,
     pub op: Op,
-    pub vars: Vec<VarSpec>,
+    /// Range of this expression's variables in `Parsed::vars`.
+    vars: Range<u32>,
     /// Ordered `name -> default` mapping (an extension from an early draft).
-    pub defaults: Vec<(String, Py<PyString>)>,
+    /// Empty, and so unallocated, for nearly every template.
+    defaults: Vec<(String, Py<PyString>)>,
 }
 
-impl ExprSpec {
-    pub fn default_for(&self, name: &str) -> Option<&Py<PyString>> {
-        self.defaults.iter().find(|(k, _)| k == name).map(|(_, v)| v)
-    }
+/// Parsed text: a whole template, or a single `URIVariable`.
+pub struct Parsed {
+    pub text: String,
+    pub exprs: Vec<ExprSpec>,
+    vars: Vec<VarSpec>,
+}
 
-    pub fn clone_ref(&self, py: Python<'_>) -> ExprSpec {
-        ExprSpec {
-            original: self.original.clone(),
-            op: self.op,
-            vars: self.vars.iter().map(|v| v.clone_ref(py)).collect(),
-            defaults: self
-                .defaults
-                .iter()
-                .map(|(k, v)| (k.clone(), v.clone_ref(py)))
-                .collect(),
-        }
+/// A borrowed view of one expression, used by expansion.
+#[derive(Clone, Copy)]
+pub struct ExprView<'a> {
+    text: &'a str,
+    spec: &'a ExprSpec,
+    /// This expression's variables only.
+    vars: &'a [VarSpec],
+}
+
+impl<'a> ExprView<'a> {
+    #[inline]
+    pub fn op(&self) -> Op {
+        self.spec.op
+    }
+    #[inline]
+    pub fn original(&self) -> &'a str {
+        &self.text[self.spec.body.start as usize..self.spec.body.end as usize]
+    }
+    #[inline]
+    pub fn vars(&self) -> &'a [VarSpec] {
+        self.vars
+    }
+    #[inline]
+    pub fn name(&self, v: &VarSpec) -> &'a str {
+        &self.text[v.name.start as usize..v.name.end as usize]
+    }
+    #[inline]
+    pub fn name_py(&self, py: Python<'_>, v: &'a VarSpec) -> &'a Py<PyString> {
+        v.name_py.get_or_init(py, || PyString::intern(py, self.name(v)).unbind())
+    }
+    #[inline]
+    pub fn has_defaults(&self) -> bool {
+        !self.spec.defaults.is_empty()
+    }
+    pub fn default_for(&self, name: &str) -> Option<&'a Py<PyString>> {
+        self.spec.defaults.iter().find(|(k, _)| k == name).map(|(_, v)| v)
+    }
+    pub fn defaults(&self) -> &'a [(String, Py<PyString>)] {
+        &self.spec.defaults
     }
 }
 
@@ -85,32 +118,33 @@ pub enum Segment {
     Expr { start: usize, end: usize, var: Option<usize> },
 }
 
-/// Find every `{...}` match. Returns `(start, end)` byte ranges of whole
-/// matches, including braces. Equivalent to the regex `{([^}]+)}`.
-pub fn scan_template(uri: &str) -> Vec<(usize, usize)> {
-    let b = uri.as_bytes();
-    let mut out = Vec::new();
-    let mut i = 0;
+/// Find the next `{...}` match at or after `i`, using the rules of the
+/// regex `{([^}]+)}`. Returns `(start, end)` of the whole match.
+#[inline]
+pub fn next_match(b: &[u8], mut i: usize) -> Option<(usize, usize)> {
     while i < b.len() {
         if b[i] == b'{' {
-            match memchr_close(b, i + 1) {
-                None => break, // no `}` anywhere after this point: no more matches
-                Some(j) if j > i + 1 => {
-                    out.push((i, j + 1));
-                    i = j + 1;
-                    continue;
-                }
-                Some(_) => {} // "{}": the regex needs at least one char
+            match b[i + 1..].iter().position(|&c| c == b'}') {
+                None => return None, // no `}` anywhere after this point
+                Some(0) => {}        // "{}": the regex needs at least one char
+                Some(off) => return Some((i, i + off + 2)),
             }
         }
         i += 1;
     }
-    out
+    None
 }
 
-#[inline]
-fn memchr_close(b: &[u8], from: usize) -> Option<usize> {
-    b[from..].iter().position(|&c| c == b'}').map(|p| p + from)
+/// Every `{...}` match in `uri`.
+pub fn scan_template(uri: &str) -> Vec<(usize, usize)> {
+    let b = uri.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while let Some((s, e)) = next_match(b, i) {
+        out.push((s, e));
+        i = e;
+    }
+    out
 }
 
 /// Build segments for `uri` given the expressions' original texts, mapping
@@ -141,8 +175,7 @@ fn parse_prefix(py: Python<'_>, s: &str) -> PyResult<(i64, Option<Py<PyAny>>)> {
     }
     // Slow path: whitespace, signs, underscores, non-ASCII digits, huge
     // numbers, invalid input. Let Python decide and raise ValueError.
-    let int_type = py.get_type::<pyo3::types::PyInt>();
-    let v = int_type.call1((s, 10))?;
+    let v = py.get_type::<pyo3::types::PyInt>().call1((s, 10))?;
     match v.extract::<i64>() {
         Ok(n) => Ok((n, None)),
         Err(_) => {
@@ -152,75 +185,151 @@ fn parse_prefix(py: Python<'_>, s: &str) -> PyResult<(i64, Option<Py<PyAny>>)> {
     }
 }
 
-/// `URIVariable(var)`: parse one expression body.
-pub fn parse_expression(py: Python<'_>, original: &str) -> PyResult<ExprSpec> {
-    let mut spec = ExprSpec {
-        original: original.to_owned(),
-        op: Op::Default,
-        vars: Vec::with_capacity(4),
-        defaults: Vec::new(),
-    };
-    parse_into(py, &mut spec)?;
-    Ok(spec)
-}
-
-/// `URIVariable.parse()`: appends to the existing variables, as upstream does.
-pub fn parse_into(py: Python<'_>, spec: &mut ExprSpec) -> PyResult<()> {
-    // Borrow the text without copying it, and put it back afterwards.
-    let original = std::mem::take(&mut spec.original);
-    let result = parse_body(py, spec, &original);
-    spec.original = original;
-    result
-}
-
-fn parse_body(py: Python<'_>, spec: &mut ExprSpec, original: &str) -> PyResult<()> {
-    let first = original
+/// `URIVariable.parse()` for the body at `text[start..end]`: sets the
+/// operator, appends variables to `vars` and records defaults.
+fn parse_body(
+    py: Python<'_>,
+    text: &str,
+    start: usize,
+    end: usize,
+    op: &mut Op,
+    vars: &mut Vec<VarSpec>,
+    defaults: &mut Vec<(String, Py<PyString>)>,
+) -> PyResult<()> {
+    let body = &text[start..end];
+    let first = body
         .chars()
         .next()
         .ok_or_else(|| PyIndexError::new_err("string index out of range"))?;
-    let mut var_list = original;
-    if let Some(op) = Op::from_char(first) {
-        spec.op = op;
-        var_list = &original[first.len_utf8()..];
+    let mut pos = start;
+    if let Some(o) = Op::from_char(first) {
+        *op = o;
+        pos += first.len_utf8();
     }
 
-    for var in var_list.split(',') {
-        let (mut name, default_val) = match var.split_once('=') {
-            Some((n, d)) => (n, Some(d)),
-            None => (var, None),
+    loop {
+        // One comma-separated item: text[pos..item_end].
+        let item_end = text[pos..end].find(',').map(|i| pos + i).unwrap_or(end);
+        let item = &text[pos..item_end];
+
+        let (name_part, default_val) = match item.find('=') {
+            Some(i) => (&item[..i], Some(&item[i + 1..])),
+            None => (item, None),
         };
-        let explode = name.ends_with('*');
-        name = name.trim_end_matches('*');
+        let explode = name_part.ends_with('*');
+        let mut name = name_part.trim_end_matches('*');
 
         let mut prefix = None;
         let mut prefix_big = None;
-        if let Some((n, p)) = name.split_once(':') {
-            name = n;
-            let (value, big) = parse_prefix(py, p)?;
+        if let Some(i) = name.find(':') {
+            let (value, big) = parse_prefix(py, &name[i + 1..])?;
             prefix = Some(value);
             prefix_big = big;
+            name = &name[..i];
         }
 
         if let Some(d) = default_val {
             if !d.is_empty() {
                 let d_py = PyString::new(py, d).unbind();
-                if let Some(slot) = spec.defaults.iter_mut().find(|(k, _)| k == name) {
+                if let Some(slot) = defaults.iter_mut().find(|(k, _)| k == name) {
                     slot.1 = d_py;
                 } else {
-                    spec.defaults.push((name.to_owned(), d_py));
+                    defaults.push((name.to_owned(), d_py));
                 }
             }
         }
 
-        spec.vars.push(VarSpec {
-            name: name.to_owned(),
+        let name_start = pos as u32;
+        vars.push(VarSpec {
+            name: name_start..name_start + name.len() as u32,
             name_py: PyOnceLock::new(),
             explode,
             prefix,
             prefix_big,
         });
+
+        if item_end >= end {
+            break;
+        }
+        pos = item_end + 1;
     }
     Ok(())
+}
+
+impl Parsed {
+    /// Parse a whole template.
+    pub fn template(py: Python<'_>, uri: &str) -> PyResult<Parsed> {
+        let mut p = Parsed { text: uri.to_owned(), exprs: Vec::new(), vars: Vec::new() };
+        let b = uri.as_bytes();
+        let mut i = 0;
+        while let Some((s, e)) = next_match(b, i) {
+            let first_var = p.vars.len() as u32;
+            let mut op = Op::Default;
+            let mut defaults = Vec::new();
+            parse_body(py, uri, s + 1, e - 1, &mut op, &mut p.vars, &mut defaults)?;
+            p.exprs.push(ExprSpec {
+                body: (s + 1) as u32..(e - 1) as u32,
+                op,
+                vars: first_var..p.vars.len() as u32,
+                defaults,
+            });
+            i = e;
+        }
+        Ok(p)
+    }
+
+    /// Parse a single expression body (`URIVariable(var)`).
+    pub fn single(py: Python<'_>, body: &str) -> PyResult<Parsed> {
+        let mut p = Parsed { text: body.to_owned(), exprs: Vec::with_capacity(1), vars: Vec::new() };
+        let mut op = Op::Default;
+        let mut defaults = Vec::new();
+        parse_body(py, body, 0, body.len(), &mut op, &mut p.vars, &mut defaults)?;
+        p.exprs.push(ExprSpec { body: 0..body.len() as u32, op, vars: 0..p.vars.len() as u32, defaults });
+        Ok(p)
+    }
+
+    /// `URIVariable.parse()` called again: appends to the variables, as
+    /// upstream does. Only valid for `single` parses.
+    pub fn reparse_single(&mut self, py: Python<'_>) -> PyResult<()> {
+        let e = &mut self.exprs[0];
+        parse_body(py, &self.text, 0, self.text.len(), &mut e.op, &mut self.vars, &mut e.defaults)?;
+        e.vars.end = self.vars.len() as u32;
+        Ok(())
+    }
+
+    #[inline]
+    pub fn view(&self, i: usize) -> ExprView<'_> {
+        let spec = &self.exprs[i];
+        ExprView { text: &self.text, spec, vars: &self.vars[spec.vars.start as usize..spec.vars.end as usize] }
+    }
+
+    /// Copy expression `i` into a standalone `single` parse.
+    pub fn extract(&self, py: Python<'_>, i: usize) -> Parsed {
+        let spec = &self.exprs[i];
+        let shift = spec.body.start;
+        let vars: Vec<VarSpec> = self.vars[spec.vars.start as usize..spec.vars.end as usize]
+            .iter()
+            .map(|v| v.clone_shifted(py, shift))
+            .collect();
+        let n = vars.len() as u32;
+        Parsed {
+            text: self.view(i).original().to_owned(),
+            exprs: vec![ExprSpec {
+                body: 0..spec.body.end - shift,
+                op: spec.op,
+                vars: 0..n,
+                defaults: spec.defaults.iter().map(|(k, v)| (k.clone(), v.clone_ref(py))).collect(),
+            }],
+            vars,
+        }
+    }
+
+    /// `(start, end)` of the whole `{...}` match of expression `i`.
+    #[inline]
+    pub fn match_range(&self, i: usize) -> (usize, usize) {
+        let b = &self.exprs[i].body;
+        (b.start as usize - 1, b.end as usize + 1)
+    }
 }
 
 #[cfg(test)]
