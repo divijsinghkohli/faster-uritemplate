@@ -24,7 +24,7 @@ pip install faster-uritemplate
 ```
 
 Pre-built wheels for Linux (x86_64, aarch64; glibc and musl), macOS (Intel and
-Apple Silicon) and Windows, Python 3.9 to 3.13. No Rust toolchain needed.
+Apple Silicon) and Windows, CPython 3.9 to 3.15. No Rust toolchain needed.
 
 ### Speeding up libraries that use `uritemplate`
 Most code reaches `uritemplate` through another library such as
