@@ -1,6 +1,7 @@
 use pyo3::prelude::*;
 
 mod operator;
+mod parser;
 mod quote;
 
 #[pymodule]
