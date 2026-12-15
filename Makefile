@@ -1,4 +1,5 @@
 PY ?= .venv/bin/python
+export PATH := $(HOME)/.cargo/bin:$(HOME)/.local/bin:$(PATH)
 
 .PHONY: dev test bench bench-baseline bench-faster report
 
