@@ -169,7 +169,7 @@ def test_orderedset_full_api():
     assert repr(o) == repr(f)
     assert_same(lambda: O().pop(), lambda: F().pop())
     s = F(["a", "b"])
-    for k in s:
+    for k in list(s):
         s.discard(k)
     assert len(s) == 0
 
