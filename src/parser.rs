@@ -5,16 +5,18 @@
 
 use pyo3::exceptions::PyIndexError;
 use pyo3::prelude::*;
+use pyo3::sync::PyOnceLock;
 use pyo3::types::PyString;
 
 use crate::operator::Op;
 
 /// One `varspec` of an expression.
-#[derive(Debug)]
 pub struct VarSpec {
     pub name: String,
-    /// Interned Python string for fast dict lookups (hash is cached).
-    pub name_py: Py<PyString>,
+    /// Interned Python string for fast dict lookups (hash cached, identity
+    /// matches interned dict keys). Created on first use, so compiling a
+    /// template does not pay for it.
+    name_py: PyOnceLock<Py<PyString>>,
     pub explode: bool,
     /// `None` when no `:N` modifier was given. Values outside the `i64` range
     /// are clamped. Slicing gives the same result.
@@ -24,8 +26,28 @@ pub struct VarSpec {
     pub prefix_big: Option<Py<PyAny>>,
 }
 
+impl VarSpec {
+    #[inline]
+    pub fn name_py<'a>(&'a self, py: Python<'_>) -> &'a Py<PyString> {
+        self.name_py.get_or_init(py, || PyString::intern(py, &self.name).unbind())
+    }
+
+    fn clone_ref(&self, py: Python<'_>) -> VarSpec {
+        let name_py = PyOnceLock::new();
+        if let Some(n) = self.name_py.get(py) {
+            let _ = name_py.set(py, n.clone_ref(py));
+        }
+        VarSpec {
+            name: self.name.clone(),
+            name_py,
+            explode: self.explode,
+            prefix: self.prefix,
+            prefix_big: self.prefix_big.as_ref().map(|p| p.clone_ref(py)),
+        }
+    }
+}
+
 /// A parsed expression: the content between `{` and `}`.
-#[derive(Debug)]
 pub struct ExprSpec {
     pub original: String,
     pub op: Op,
@@ -43,17 +65,7 @@ impl ExprSpec {
         ExprSpec {
             original: self.original.clone(),
             op: self.op,
-            vars: self
-                .vars
-                .iter()
-                .map(|v| VarSpec {
-                    name: v.name.clone(),
-                    name_py: v.name_py.clone_ref(py),
-                    explode: v.explode,
-                    prefix: v.prefix,
-                    prefix_big: v.prefix_big.as_ref().map(|p| p.clone_ref(py)),
-                })
-                .collect(),
+            vars: self.vars.iter().map(|v| v.clone_ref(py)).collect(),
             defaults: self
                 .defaults
                 .iter()
@@ -145,7 +157,7 @@ pub fn parse_expression(py: Python<'_>, original: &str) -> PyResult<ExprSpec> {
     let mut spec = ExprSpec {
         original: original.to_owned(),
         op: Op::Default,
-        vars: Vec::new(),
+        vars: Vec::with_capacity(4),
         defaults: Vec::new(),
     };
     parse_into(py, &mut spec)?;
@@ -154,12 +166,19 @@ pub fn parse_expression(py: Python<'_>, original: &str) -> PyResult<ExprSpec> {
 
 /// `URIVariable.parse()`: appends to the existing variables, as upstream does.
 pub fn parse_into(py: Python<'_>, spec: &mut ExprSpec) -> PyResult<()> {
-    let original = spec.original.clone();
+    // Borrow the text without copying it, and put it back afterwards.
+    let original = std::mem::take(&mut spec.original);
+    let result = parse_body(py, spec, &original);
+    spec.original = original;
+    result
+}
+
+fn parse_body(py: Python<'_>, spec: &mut ExprSpec, original: &str) -> PyResult<()> {
     let first = original
         .chars()
         .next()
         .ok_or_else(|| PyIndexError::new_err("string index out of range"))?;
-    let mut var_list = original.as_str();
+    let mut var_list = original;
     if let Some(op) = Op::from_char(first) {
         spec.op = op;
         var_list = &original[first.len_utf8()..];
@@ -195,7 +214,7 @@ pub fn parse_into(py: Python<'_>, spec: &mut ExprSpec) -> PyResult<()> {
 
         spec.vars.push(VarSpec {
             name: name.to_owned(),
-            name_py: PyString::intern(py, name).unbind(),
+            name_py: PyOnceLock::new(),
             explode,
             prefix,
             prefix_big,

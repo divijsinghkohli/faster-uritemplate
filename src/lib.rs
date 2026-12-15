@@ -26,18 +26,45 @@ use quote::SafeSet;
 struct Compiled {
     exprs: Vec<ExprSpec>,
     segments: Vec<Segment>,
+    /// `variable_names` as Python strings, built on first use.
+    names_py: PyOnceLock<Py<PyList>>,
 }
 
 impl Compiled {
+    /// Scan and parse in a single pass.
     fn new(py: Python<'_>, uri: &str) -> PyResult<Compiled> {
-        let matches = scan_template(uri);
-        let mut exprs = Vec::with_capacity(matches.len());
-        for &(s, e) in &matches {
-            exprs.push(parse_expression(py, &uri[s + 1..e - 1])?);
+        let b = uri.as_bytes();
+        let mut exprs = Vec::new();
+        let mut segments = Vec::new();
+        let mut last = 0;
+        let mut i = 0;
+        // Same matching rules as `scan_template` (the regex `{([^}]+)}`).
+        while i < b.len() {
+            if b[i] == b'{' {
+                match b[i + 1..].iter().position(|&c| c == b'}') {
+                    None => break,
+                    Some(0) => {}
+                    Some(off) => {
+                        let end = i + 1 + off + 1;
+                        if i > last {
+                            segments.push(Segment::Lit(last, i));
+                        }
+                        exprs.push(parse_expression(py, &uri[i + 1..end - 1])?);
+                        // Duplicate expressions have identical specs, so each
+                        // match can use its own index.
+                        segments.push(Segment::Expr { start: i, end, var: Some(exprs.len() - 1) });
+                        last = end;
+                        i = end;
+                        continue;
+                    }
+                }
+            }
+            i += 1;
         }
-        let originals: Vec<&str> = exprs.iter().map(|x| x.original.as_str()).collect();
-        let segments = build_segments(uri, &matches, &originals);
-        Ok(Compiled { exprs, segments })
+        if last < uri.len() {
+            segments.push(Segment::Lit(last, uri.len()));
+        }
+        Ok(Compiled { exprs, segments, names_py: PyOnceLock::new() })
     }
 
     /// Variable names in order of first appearance (`variable_names`).
@@ -52,15 +79,49 @@ impl Compiled {
         }
         names
     }
+
+    fn names_py<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        let list = self
+            .names_py
+            .get_or_try_init(py, || -> PyResult<_> { Ok(PyList::new(py, self.names())?.unbind()) })?;
+        Ok(list.bind(py).clone())
+    }
 }
 
+/// FxHash (as used in rustc): much faster than SipHash for short keys.
+/// The cache is never exposed to untrusted hashing, so HashDoS is not a concern.
+#[derive(Default, Clone, Copy)]
+struct FxHasher(u64);
+
+impl std::hash::Hasher for FxHasher {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        const K: u64 = 0xf1357aea2e62a9c5;
+        let mut h = self.0;
+        let mut chunks = bytes.chunks_exact(8);
+        for c in &mut chunks {
+            h = (h.rotate_left(5) ^ u64::from_le_bytes(c.try_into().unwrap())).wrapping_mul(K);
+        }
+        for &b in chunks.remainder() {
+            h = (h.rotate_left(5) ^ b as u64).wrapping_mul(K);
+        }
+        self.0 = h;
+    }
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+type FxBuild = std::hash::BuildHasherDefault<FxHasher>;
+
 const CACHE_LIMIT: usize = 1024;
-static CACHE: OnceLock<Mutex<HashMap<String, Arc<Compiled>>>> = OnceLock::new();
+static CACHE: OnceLock<Mutex<HashMap<String, Arc<Compiled>, FxBuild>>> = OnceLock::new();
 
 /// Parse `uri`, reusing a previous parse of the same string. Parsing is pure,
 /// so the cache cannot change results.
 fn compiled_cached(py: Python<'_>, uri: &str) -> PyResult<Arc<Compiled>> {
-    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::default()));
     if let Some(c) = cache.lock().unwrap().get(uri) {
         return Ok(c.clone());
     }
@@ -75,11 +136,12 @@ fn compiled_cached(py: Python<'_>, uri: &str) -> PyResult<Arc<Compiled>> {
 
 /// Render `uri` using `segments` and the expression specs.
 /// `replace` selects partial-expansion behaviour.
-fn render(
+#[inline]
+fn render<'s>(
     py: Python<'_>,
     uri: &str,
     segments: &[Segment],
-    specs: &[&ExprSpec],
+    spec_at: impl Fn(usize) -> &'s ExprSpec,
     lookup: &Lookup<'_, '_>,
     replace: bool,
 ) -> PyResult<String> {
@@ -90,7 +152,7 @@ fn render(
             Segment::Expr { start, end, var } => {
                 let mark = out.len();
                 if let Some(i) = var {
-                    expand_expr(py, specs[i], lookup, &mut out)?;
+                    expand_expr(py, spec_at(i), lookup, &mut out)?;
                 }
                 if replace && out.len() == mark {
                     out.push_str(&uri[start..end]);
@@ -115,11 +177,11 @@ fn operator_member<'py>(py: Python<'py>, op: Op) -> PyResult<Bound<'py, PyAny>> 
     cls.bind(py).call1((op.value(),))
 }
 
-fn ordered_set<'py>(py: Python<'py>, names: &[&str]) -> PyResult<Bound<'py, PyAny>> {
+fn ordered_set<'py>(py: Python<'py>, names: Bound<'py, PyList>) -> PyResult<Bound<'py, PyAny>> {
     let cls = ORDERED_SET_CLS.get_or_try_init(py, || -> PyResult<_> {
         Ok(py.import("faster_uritemplate.orderedset")?.getattr("OrderedSet")?.unbind())
     })?;
-    cls.bind(py).call1((PyList::new(py, names)?,))
+    cls.bind(py).call1((names,))
 }
 
 fn op_from_object(obj: &Bound<'_, PyAny>) -> PyResult<Op> {
@@ -182,7 +244,7 @@ impl URIVariable {
                 Some(big) => opts.set_item("prefix", big.bind(py))?,
                 None => opts.set_item("prefix", v.prefix)?,
             }
-            list.append(PyTuple::new(py, [v.name_py.bind(py).clone().into_any(), opts.into_any()])?)?;
+            list.append(PyTuple::new(py, [v.name_py(py).bind(py).clone().into_any(), opts.into_any()])?)?;
         }
         Ok(list)
     }
@@ -291,16 +353,15 @@ impl URITemplate {
                 if self.compiled.exprs.is_empty() {
                     return Ok(self.uri_s.clone());
                 }
-                let specs: Vec<&ExprSpec> = self.compiled.exprs.iter().collect();
-                render(py, &self.uri_s, self.segments(), &specs, lookup, replace)
+                let exprs = &self.compiled.exprs;
+                render(py, &self.uri_s, self.segments(), |i| &exprs[i], lookup, replace)
             }
             Some(objs) => {
                 if objs.is_empty() {
                     return Ok(self.uri_s.clone());
                 }
                 let refs: Vec<PyRef<'_, URIVariable>> = objs.iter().map(|o| o.borrow(py)).collect();
-                let specs: Vec<&ExprSpec> = refs.iter().map(|r| &r.spec).collect();
-                render(py, &self.uri_s, self.segments(), &specs, lookup, replace)
+                render(py, &self.uri_s, self.segments(), |i| &refs[i].spec, lookup, replace)
             }
         }
     }
@@ -373,7 +434,7 @@ impl URITemplate {
     #[getter]
     fn variable_names(&mut self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         if self.names.is_none() {
-            let set = ordered_set(py, &self.compiled.names())?;
+            let set = ordered_set(py, self.compiled.names_py(py)?)?;
             self.names = Some(set.unbind());
         }
         Ok(self.names.as_ref().unwrap().clone_ref(py))
@@ -549,8 +610,7 @@ fn api_expand(py: Python<'_>, uri: &Bound<'_, PyString>, var_dict: Option<&Bound
     if c.exprs.is_empty() {
         return Ok(s.into_owned());
     }
-    let specs: Vec<&ExprSpec> = c.exprs.iter().collect();
-    render(py, &s, &c.segments, &specs, &lookup, false)
+    render(py, &s, &c.segments, |i| &c.exprs[i], &lookup, false)
 }
 
 /// `uritemplate.partial(uri, var_dict=None, **kwargs)`.
@@ -563,8 +623,7 @@ fn api_partial(py: Python<'_>, uri: &Bound<'_, PyString>, var_dict: Option<&Boun
     let out = if c.exprs.is_empty() {
         s.into_owned()
     } else {
-        let specs: Vec<&ExprSpec> = c.exprs.iter().collect();
-        render(py, &s, &c.segments, &specs, &lookup, true)?
+        render(py, &s, &c.segments, |i| &c.exprs[i], &lookup, true)?
     };
     let oc = compiled_cached(py, &out)?;
     Ok(URITemplate::from_compiled(py, &out, oc))
@@ -575,7 +634,7 @@ fn api_partial(py: Python<'_>, uri: &Bound<'_, PyString>, var_dict: Option<&Boun
 #[pyo3(name = "variables")]
 fn api_variables<'py>(py: Python<'py>, uri: &Bound<'py, PyString>) -> PyResult<Bound<'py, PyAny>> {
     let c = compiled_cached(py, &uri.to_cow()?)?;
-    ordered_set(py, &c.names())
+    ordered_set(py, c.names_py(py)?)
 }
 
 /// `uritemplate.variable.quote(value, safe)`.

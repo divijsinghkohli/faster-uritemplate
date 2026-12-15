@@ -34,6 +34,72 @@ fn builtin<'py>(py: Python<'py>, cell: &'static PyOnceLock<Py<PyAny>>, name: &st
         .clone())
 }
 
+/// Iterate a value the way `for v in value` does, with index-based fast
+/// paths for exact lists and tuples (no iterator object).
+pub enum Items<'py> {
+    List(Bound<'py, PyList>, usize),
+    Tuple(Bound<'py, PyTuple>, usize),
+    Iter(Bound<'py, pyo3::types::PyIterator>),
+}
+
+impl<'py> Iterator for Items<'py> {
+    type Item = PyResult<Bound<'py, PyAny>>;
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Items::List(l, i) => {
+                if *i < l.len() {
+                    *i += 1;
+                    Some(l.get_item(*i - 1))
+                } else {
+                    None
+                }
+            }
+            Items::Tuple(t, i) => {
+                if *i < t.len() {
+                    *i += 1;
+                    Some(t.get_item(*i - 1))
+                } else {
+                    None
+                }
+            }
+            Items::Iter(it) => it.next(),
+        }
+    }
+}
+
+#[inline]
+pub fn iter_items<'py>(v: &Bound<'py, PyAny>) -> PyResult<Items<'py>> {
+    if v.is_exact_instance_of::<PyList>() {
+        return Ok(Items::List(v.cast::<PyList>().unwrap().clone(), 0));
+    }
+    if v.is_exact_instance_of::<PyTuple>() {
+        return Ok(Items::Tuple(v.cast::<PyTuple>().unwrap().clone(), 0));
+    }
+    Ok(Items::Iter(v.try_iter()?))
+}
+
+/// Append the decimal form of `n` (what `str(n)` gives).
+#[inline]
+fn push_i64(out: &mut String, n: i64) {
+    let mut buf = [0u8; 20];
+    let mut i = buf.len();
+    let mut m = n.unsigned_abs();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (m % 10) as u8;
+        m /= 10;
+        if m == 0 {
+            break;
+        }
+    }
+    if n < 0 {
+        out.push('-');
+    }
+    // SAFETY: ASCII digits only.
+    out.push_str(unsafe { std::str::from_utf8_unchecked(&buf[i..]) });
+}
+
 /// `list_test`: `isinstance(value, (list, tuple))`.
 #[inline]
 pub fn list_test(v: &Bound<'_, PyAny>) -> bool {
@@ -70,7 +136,7 @@ pub fn is_list_of_tuples(v: &Bound<'_, PyAny>) -> PyResult<bool> {
     if !v.is_truthy()? || !list_test(v) {
         return Ok(false);
     }
-    for item in v.try_iter()? {
+    for item in iter_items(v)? {
         let item = item?;
         if !item.is_instance_of::<PyTuple>() || item.len()? != 2 {
             return Ok(false);
@@ -84,7 +150,7 @@ pub fn is_list_of_tuples(v: &Bound<'_, PyAny>) -> PyResult<bool> {
 fn items<'py>(v: &Bound<'py, PyAny>, tuples: bool) -> PyResult<Vec<(Bound<'py, PyAny>, Bound<'py, PyAny>)>> {
     let mut out = Vec::new();
     if tuples {
-        for item in v.try_iter()? {
+        for item in iter_items(v)? {
             let item = item?;
             out.push((item.get_item(0)?, item.get_item(1)?));
         }
@@ -125,7 +191,7 @@ fn items<'py>(v: &Bound<'py, PyAny>, tuples: bool) -> PyResult<Vec<(Bound<'py, P
     // General case: exactly what upstream does.
     let py = v.py();
     let sorted = builtin(py, &SORTED, "sorted")?.call1((v.call_method0("items")?,))?;
-    for item in sorted.try_iter()? {
+    for item in iter_items(&sorted)? {
         let item = item?;
         out.push((item.get_item(0)?, item.get_item(1)?));
     }
@@ -194,6 +260,13 @@ fn op_text<'a>(v: &'a Bound<'_, PyAny>) -> PyResult<Cow<'a, str>> {
 /// `Operator.quote(value)`.
 #[inline]
 pub fn op_quote_into(op: Op, v: &Bound<'_, PyAny>, out: &mut String) -> PyResult<()> {
+    // Digits and '-' never need encoding, under any operator.
+    if v.is_exact_instance_of::<PyInt>() {
+        if let Ok(n) = v.extract::<i64>() {
+            push_i64(out, n);
+            return Ok(());
+        }
+    }
     let text = op_text(v)?;
     if op.keeps_encoded() {
         if has_pct_escape(text.as_bytes()) {
@@ -210,6 +283,12 @@ pub fn op_quote_into(op: Op, v: &Bound<'_, PyAny>, out: &mut String) -> PyResult
 /// Module-level `quote(value, safe)`: `bytes` are quoted raw, `str` is
 /// UTF-8 encoded (strict), anything else goes through `str()`.
 pub fn mod_quote_into(v: &Bound<'_, PyAny>, safe: SafeSet, out: &mut String) -> PyResult<()> {
+    if v.is_exact_instance_of::<PyInt>() {
+        if let Ok(n) = v.extract::<i64>() {
+            push_i64(out, n);
+            return Ok(());
+        }
+    }
     if let Ok(b) = v.cast::<PyBytes>() {
         quote_into(out, b.as_bytes(), safe);
         return Ok(());
@@ -251,7 +330,7 @@ pub fn string_expansion(op: Op, _name: &str, v: &Bound<'_, PyAny>, explode: bool
     }
     match shape(v)? {
         Shape::List => {
-            for (i, item) in v.try_iter()?.enumerate() {
+            for (i, item) in iter_items(v)?.enumerate() {
                 if i > 0 {
                     out.push(',');
                 }
@@ -297,7 +376,7 @@ pub fn label_path_expansion(op: Op, _name: &str, v: &Bound<'_, PyAny>, explode: 
                 join = ",";
             }
             let mut n = 0;
-            for item in v.try_iter()? {
+            for item in iter_items(v)? {
                 let item = item?;
                 if item.is_none() {
                     continue;
@@ -351,7 +430,7 @@ pub fn semi_path_expansion(op: Op, name: &str, v: &Bound<'_, PyAny>, explode: bo
         Shape::List => {
             if explode {
                 let mut n = 0;
-                for item in v.try_iter()? {
+                for item in iter_items(v)? {
                     let item = item?;
                     if item.is_none() {
                         continue;
@@ -368,7 +447,7 @@ pub fn semi_path_expansion(op: Op, name: &str, v: &Bound<'_, PyAny>, explode: bo
             } else {
                 out.push_str(name);
                 out.push('=');
-                for (i, item) in v.try_iter()?.enumerate() {
+                for (i, item) in iter_items(v)?.enumerate() {
                     if i > 0 {
                         out.push(',');
                     }
@@ -438,7 +517,7 @@ pub fn query_expansion(op: Op, name: &str, v: &Bound<'_, PyAny>, explode: bool, 
                 return Ok(false);
             }
             if explode {
-                for (i, item) in v.try_iter()?.enumerate() {
+                for (i, item) in iter_items(v)?.enumerate() {
                     if i > 0 {
                         out.push_str(join);
                     }
@@ -449,7 +528,7 @@ pub fn query_expansion(op: Op, name: &str, v: &Bound<'_, PyAny>, explode: bool, 
             } else {
                 out.push_str(name);
                 out.push('=');
-                for (i, item) in v.try_iter()?.enumerate() {
+                for (i, item) in iter_items(v)?.enumerate() {
                     if i > 0 {
                         out.push(',');
                     }
@@ -580,7 +659,7 @@ pub fn expand_expr(py: Python<'_>, spec: &ExprSpec, lookup: &Lookup<'_, '_>, out
     let f = expansion_for(op);
     let mut count = 0usize;
     for var in &spec.vars {
-        let mut value = lookup.get(py, &var.name_py)?;
+        let mut value = lookup.get(py, var.name_py(py))?;
         if !spec.defaults.is_empty() {
             let falsy = match &value {
                 None => true,
